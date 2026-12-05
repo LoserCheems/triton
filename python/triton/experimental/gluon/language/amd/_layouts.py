@@ -28,8 +28,7 @@ class AMDMFMALayout(DistributedLayout):
             Defaults to a unit tile layout, i.e., a single tile on all dimensions.
         cga_layout (Optional[List[List[int]]]): Bases describing CTA tiling.
         mmac_layout (int): HCU MMAC fragment layout. ``0`` keeps the standard
-            AMD MFMA layout and is automatically mapped to the compatible
-            legacy MMAC layout on gfx938. ``1`` selects that layout explicitly.
+            AMD MFMA layout; ``1`` selects the gfx938 legacy MMAC layout.
 
     Current supported versions:
 

@@ -91,7 +91,6 @@ struct GluonOpBuilder : public TritonOpBuilder {
       : TritonOpBuilder(context), arch(arch) {}
 
   bool isRubin() const { return arch == "sm107"; }
-  bool isHygonGfx938() const { return StringRef(arch).starts_with("gfx938"); }
 
   // Construct an attribute or type while calling its verifier. Error messages
   // are intercepted and sent back to Python via a C++ exception.
@@ -578,14 +577,6 @@ void init_gluon_ir(py::module_ &m) {
              unsigned rank = warpsPerCta.size();
              auto cgaLayout = buildCgaLayoutAttr(ctx, cgaBases, rank);
              auto layout = *ttg::symbolizeMmacLayout(mmacLayout);
-             // gfx938 implements HCU MMAC rather than AMD MFMA. Keep the
-             // existing AMDMFMALayout API and select its compatible fragment
-             // layout when the caller did not request an HCU layout.
-             bool isMmacShape = instrShape.size() == 3 &&
-                                instrShape[0] == 16 && instrShape[1] == 16;
-             if (self.isHygonGfx938() && isMmacShape &&
-                 layout == ttg::MmacLayout::MFMA)
-               layout = ttg::MmacLayout::LEGACY;
              return self.getChecked<ttg::AMDMfmaEncodingAttr>(
                  ctx, version, warpsPerCta, instrShape, transposed, cgaLayout,
                  tilesPerWarp, elementBitWidth, layout);

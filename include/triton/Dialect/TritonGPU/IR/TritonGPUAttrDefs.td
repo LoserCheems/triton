@@ -1,6 +1,7 @@
 #ifndef TRITONGPU_ATTRDEFS
 #define TRITONGPU_ATTRDEFS
 
+include "mlir/IR/EnumAttr.td"
 include "triton/Dialect/TritonGPU/IR/TritonGPUAttrInterfaces.td"
 
 // Set bits select warp and CTA coordinates that must be zero.

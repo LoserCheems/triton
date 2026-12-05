@@ -18,6 +18,7 @@ from pathlib import Path
 
 instrument = functools.partial(_instrument, backend="amd")
 
+_HYGON_TARGET_TRIPLE = "amdgcn-amd-amdhsa"
 _HYGON_DATA_LAYOUT = (
     "e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-"
     "p6:32:32-p7:160:256:256:32-p8:128:128:128:48-i64:64-v16:16-"
@@ -36,7 +37,7 @@ def _get_target_triple(processor: str) -> str:
     # gfx938 is an AMDGCN-compatible Hygon target which is not registered in
     # upstream LLVM. HCU codegen handles the processor itself.
     if _is_hygon_arch(processor):
-        return "amdgcn-amd-amdhsa"
+        return _HYGON_TARGET_TRIPLE
     return amd.get_target_triple(processor)
 
 
@@ -66,6 +67,15 @@ def _adapt_llir_for_hygon(llir: str) -> str:
     )
     if num_data_layouts != 1:
         raise RuntimeError(f"expected one LLVM target data layout, found {num_data_layouts}")
+    llir, num_target_triples = re.subn(
+        r'^target triple = "[^"]+"$',
+        f'target triple = "{_HYGON_TARGET_TRIPLE}"',
+        llir,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    if num_target_triples != 1:
+        raise RuntimeError(f"expected one LLVM target triple, found {num_target_triples}")
     llir = llir.replace("gfx942", "gfx938")
     # LLVM 24 adds the final argument type to the intrinsic mangling and uses
     # i32 for the buffer size. HCU LLVM 22 implements the same operation under
@@ -117,7 +127,6 @@ def _assemble_hygon_hsaco(amdgcn: str, target_triple: str) -> bytes:
                 "-mllvm=-disable-cluster-lds-memops=true",
                 "-mllvm=-hcu-pre-emit-load-store-opt=false",
                 "-mllvm=-support-768-vgprs=true",
-                "-O3",
                 "-x", "assembler",
                 str(asm_file),
                 "-o", str(hsaco_file),

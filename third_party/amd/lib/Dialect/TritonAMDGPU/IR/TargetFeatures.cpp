@@ -18,7 +18,8 @@ namespace {
   return succeeded(info) ? *info : ::mlir::ROCDL::TargetInfo();
 }
 
-ISAFamily computeISAFamily(const ::mlir::ROCDL::TargetInfo &info);
+ISAFamily computeISAFamily(StringRef arch,
+                           const ::mlir::ROCDL::TargetInfo &info);
 } // namespace
 
 TargetFeatures::TargetFeatures(std::optional<StringRef> arch)
@@ -26,7 +27,7 @@ TargetFeatures::TargetFeatures(std::optional<StringRef> arch)
 
 TargetFeatures::TargetFeatures(StringRef arch)
     : arch(arch.str()), baseArch(arch.split("-strict").first),
-      info(parseTargetInfo(arch)), isaFamily(computeISAFamily(info)) {}
+      info(parseTargetInfo(arch)), isaFamily(computeISAFamily(baseArch, info)) {}
 
 TargetFeatures TargetFeatures::fromModuleOp(ModuleOp moduleOp) {
   auto targetAttr =
@@ -57,7 +58,14 @@ StringRef TargetFeatures::getBaseArch() const { return baseArch; }
 ISAFamily TargetFeatures::getISAFamily() const { return isaFamily; }
 
 namespace {
-ISAFamily computeISAFamily(const ::mlir::ROCDL::TargetInfo &info) {
+ISAFamily computeISAFamily(StringRef arch,
+                           const ::mlir::ROCDL::TargetInfo &info) {
+  // Hygon BW1100 exposes gfx938 through DTK. Upstream LLVM does not currently
+  // register that processor name, but its GPU programming model and the
+  // Triton/Gluon features used by this backend correspond to CDNA3.
+  if (arch.split(':').first == "gfx938")
+    return ISAFamily::CDNA3;
+
   // Classify by generation and feature rather than by processor name, so that
   // generic targets and processors added to LLVM later land in the family
   // whose instructions they have. See
@@ -112,6 +120,8 @@ bool TargetFeatures::isGFX1250Strict() const {
 }
 
 int TargetFeatures::getWarpSize() const {
+  if (baseArch.split(':').first == "gfx938")
+    return 64;
   return info.getWavefrontSize().value_or(32);
 }
 

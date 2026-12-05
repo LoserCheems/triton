@@ -13,9 +13,94 @@ import tempfile
 import re
 import functools
 import warnings
+import subprocess
 from pathlib import Path
 
 instrument = functools.partial(_instrument, backend="amd")
+
+
+def _is_hygon_arch(arch: str) -> bool:
+    return arch.split(':')[0] == "gfx938"
+
+
+def _get_target_triple(processor: str) -> str:
+    # gfx938 is an AMDGCN-compatible Hygon target which is not registered in
+    # upstream LLVM. HCU codegen handles the processor itself.
+    if _is_hygon_arch(processor):
+        return "amdgcn-amd-amdhsa"
+    return amd.get_target_triple(processor)
+
+
+def _get_llvm_processor(processor: str) -> str:
+    # Use the corresponding upstream CDNA3 processor for target-independent
+    # LLVM lowering, then restore gfx938 before HCU code generation.
+    return "gfx942" if _is_hygon_arch(processor) else processor
+
+
+def _get_hygon_clang_path() -> str:
+    return os.environ.get("TRITON_HIP_CLANG_PATH", "/opt/dtk/aillvm/bin/clang")
+
+
+def _adapt_llir_for_hygon(llir: str) -> str:
+    llir = llir.replace("gfx942", "gfx938")
+    # LLVM 24 adds the final argument type to the intrinsic mangling and uses
+    # i32 for the buffer size. HCU LLVM 22 implements the same operation under
+    # the older name with an i64 buffer-size argument.
+    llir = llir.replace("llvm.amdgcn.make.buffer.rsrc.p8.p1.i32", "llvm.amdgcn.make.buffer.rsrc.p8.p1")
+    llir = llir.replace("i16 0, i32 2147483646, i32 159744", "i16 0, i64 2147483646, i32 159744")
+    llir = llir.replace("ptr addrspace(1) readnone, i16, i32, i32)",
+                        "ptr addrspace(1) readnone, i16, i64, i32)")
+    # LLVM 24 alias-scope domains carry a self-reference flag which predates
+    # HCU LLVM 22's parser contract.
+    return llir.replace('!"amdg.AsyncOps", i1 false, ', '!"amdg.AsyncOps", ')
+
+
+def _compile_hygon_amdgcn(llir: str, target_triple: str) -> str:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        llir_file = Path(tmp_dir) / "kernel.ll"
+        asm_file = Path(tmp_dir) / "kernel.s"
+        llir_file.write_text(llir)
+        subprocess.run(
+            [
+                _get_hygon_clang_path(),
+                "-x", "ir",
+                "-target", target_triple,
+                "-mcpu=gfx938:xnack-",
+                "-O3",
+                "-mllvm=-support-768-vgprs=true",
+                "-mllvm=-enable-hcu-approx-func-fp-math=true",
+                "-mllvm=-hcu-update-wait-by-reverse-search=true",
+                str(llir_file),
+                "-S",
+                "-o", str(asm_file),
+            ],
+            check=True,
+        )
+        return asm_file.read_text()
+
+
+def _assemble_hygon_hsaco(amdgcn: str, target_triple: str) -> bytes:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        asm_file = Path(tmp_dir) / "kernel.s"
+        hsaco_file = Path(tmp_dir) / "kernel.hsaco"
+        asm_file.write_text(amdgcn)
+        subprocess.run(
+            [
+                _get_hygon_clang_path(),
+                "-target", target_triple,
+                "-mcpu=gfx938:xnack-",
+                "-mllvm=-check-valu-data-forward-hazards=0",
+                "-mllvm=-disable-cluster-lds-memops=true",
+                "-mllvm=-hcu-pre-emit-load-store-opt=false",
+                "-mllvm=-support-768-vgprs=true",
+                "-O3",
+                "-x", "assembler",
+                str(asm_file),
+                "-o", str(hsaco_file),
+            ],
+            check=True,
+        )
+        return hsaco_file.read_bytes()
 
 
 def get_amd_codegen_path() -> str:
@@ -270,7 +355,7 @@ def assemble_amdgcn(assembly: str, processor: str, features: str) -> bytes:
     status = library.triton_amdgpu_assemble(
         source,
         len(source),
-        amd.get_target_triple(processor).encode("utf-8"),
+        _get_target_triple(processor).encode("utf-8"),
         processor.encode("utf-8"),
         features.encode("utf-8"),
         ctypes.byref(object_file),
@@ -736,16 +821,17 @@ class HIPBackend(BaseBackend):
         llvm.init_targets()
         context = llvm.context()
         llvm_mod = llvm.to_module(mod, context)
-        target_triple = amd.get_target_triple(options.arch)
-        amd.attach_target_triple(llvm_mod, options.arch)
+        llvm_processor = _get_llvm_processor(options.arch)
+        target_triple = _get_target_triple(llvm_processor)
+        amd.attach_target_triple(llvm_mod, llvm_processor)
         target_features = ''
         if knobs.compilation.enable_asan:
             target_features = '+xnack'
-        llvm.attach_datalayout(llvm_mod, target_triple, options.arch, target_features, get_llvm_flags(options))
+        llvm.attach_datalayout(llvm_mod, target_triple, llvm_processor, target_features, get_llvm_flags(options))
 
         # Set various control constants on the LLVM module so that device
         # libraries can resolve references to them.
-        amd.set_isa_version(llvm_mod, options.arch)
+        amd.set_isa_version(llvm_mod, llvm_processor)
         amd.set_abi_version(llvm_mod, 500)
         amd.set_bool_control_constant(llvm_mod, "__oclc_finite_only_opt", False)
         amd.set_bool_control_constant(llvm_mod, "__oclc_correctly_rounded_sqrt32", True)
@@ -810,7 +896,7 @@ class HIPBackend(BaseBackend):
             elif name == 'target-features':
                 target_features = value
         # An absent or empty per-function CPU uses the target-machine default.
-        target_cpu = target_cpu or options.arch
+        target_cpu = target_cpu or llvm_processor
 
         if knobs.compilation.enable_asan:
             llvm.link_extern_libs(llvm_mod, [get_amd_bitcode_path("asanrtl")])
@@ -841,7 +927,7 @@ class HIPBackend(BaseBackend):
             kernel_fn.remove_fn_attr(name)
             kernel_fn.add_fn_attr(name, value)
 
-        llvm.optimize_module(llvm_mod, llvm.OPTIMIZE_O3, options.arch, '', get_llvm_flags(options),
+        llvm.optimize_module(llvm_mod, llvm.OPTIMIZE_O3, llvm_processor, '', get_llvm_flags(options),
                              options.enable_fp_fusion, disable_vector_combine=True)
 
         # Architectures with architected SGPRs store the workgroup id in ttmp9 (X) and ttmp7 (Y[15:0], Z[31:16]).
@@ -849,7 +935,7 @@ class HIPBackend(BaseBackend):
         # optimize_module from calls to @llvm.amdgcn.workgroup.id.x/y/z(). We cannot rely on this because a
         # dispatch dimensions might be used even if there is no program_id() call for it.
         # Attributes provided through llvm_fn_attrs are kept.
-        if amd.has_architected_sgprs(options.arch):
+        if amd.has_architected_sgprs(llvm_processor):
             user_attrs = {name for name, _ in options.llvm_fn_attrs}
             for dim in "xyz":
                 attr = f"amdgpu-no-workgroup-id-{dim}"
@@ -877,7 +963,8 @@ class HIPBackend(BaseBackend):
         # Disable inlining of print related functions,
         # because inlining of these function could slow down compilation significantly
         amd.disable_print_inline(llvm_mod)
-        return str(llvm_mod)
+        llir = str(llvm_mod)
+        return _adapt_llir_for_hygon(llir) if _is_hygon_arch(options.arch) else llir
 
     @staticmethod
     def make_amdgcn(src, metadata, options):
@@ -890,7 +977,7 @@ class HIPBackend(BaseBackend):
         # llvm -> hsaco
         flags = get_llvm_flags(options)
         features = ''
-        target_triple = amd.get_target_triple(options.arch)
+        target_triple = _get_target_triple(options.arch)
         ir_hash = hashlib.sha256(src.encode("utf-8")).hexdigest()
         dump_file_id = names[0] + '_' + ir_hash
 
@@ -902,6 +989,9 @@ class HIPBackend(BaseBackend):
                 disabled_passes = requested_passes
         dump_llvm_ir = knobs.getenv_bool("LLVM_IR_ENABLE_DUMP", False)
 
+        if _is_hygon_arch(options.arch) and (knobs.amd.dump_mir or knobs.amd.swap_mir):
+            raise ValueError("MIR dump/swap is not supported by the external HCU codegen path")
+
         if knobs.amd.dump_mir:
             # translate_to_mir dumps both the pre-machine-scheduler MIR and, built
             # from that same MachineFunction, the scheduling DAG (a (bb, position)
@@ -910,7 +1000,9 @@ class HIPBackend(BaseBackend):
                                  dump_file_id, knobs.amd.dump_mir, disabled_passes, dump_llvm_ir)
         if knobs.amd.swap_mir_enable_misched and not knobs.amd.swap_mir:
             raise ValueError("TRITON_SWAP_MIR_ENABLE_MISCHED requires TRITON_SWAP_MIR to be set")
-        if knobs.amd.swap_mir:
+        if _is_hygon_arch(options.arch):
+            amdgcn = _compile_hygon_amdgcn(src, target_triple)
+        elif knobs.amd.swap_mir:
             amdgcn = translate_mir_to_asm(os.path.join(knobs.amd.swap_mir, dump_file_id + '.txt'), target_triple,
                                           options.arch, features, flags, options.enable_fp_fusion, False,
                                           knobs.amd.swap_mir_enable_misched, dump_llvm_ir)
@@ -935,6 +1027,8 @@ class HIPBackend(BaseBackend):
 
     @staticmethod
     def make_hsaco(src, metadata, options):
+        if _is_hygon_arch(options.arch):
+            return _assemble_hygon_hsaco(src, _get_target_triple(options.arch))
         target_features = []
         if knobs.compilation.enable_asan:
             target_features.append('+xnack')
@@ -963,4 +1057,9 @@ class HIPBackend(BaseBackend):
 
     @functools.lru_cache()
     def hash(self):
-        return f'{self.target}-{get_amd_codegen_revision()}'
+        codegen = get_amd_codegen_revision()
+        if _is_hygon_arch(self.target.arch):
+            # The final two compilation stages use HCU clang instead of the
+            # bundled upstream AMD codegen library. Keep their caches isolated.
+            return f'{self.target}-{codegen}-hcu-clang-{_get_hygon_clang_path()}'
+        return f'{self.target}-{codegen}'

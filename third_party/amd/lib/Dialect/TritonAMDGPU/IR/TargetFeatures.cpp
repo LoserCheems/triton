@@ -120,7 +120,7 @@ bool TargetFeatures::isGFX1250Strict() const {
 }
 
 int TargetFeatures::getWarpSize() const {
-  if (baseArch.split(':').first == "gfx938")
+  if (StringRef(baseArch).split(':').first == "gfx938")
     return 64;
   return info.getWavefrontSize().value_or(32);
 }

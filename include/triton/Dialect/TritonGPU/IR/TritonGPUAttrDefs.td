@@ -1,8 +1,8 @@
 #ifndef TRITONGPU_ATTRDEFS
 #define TRITONGPU_ATTRDEFS
 
-include "mlir/IR/EnumAttr.td"
 include "triton/Dialect/TritonGPU/IR/TritonGPUAttrInterfaces.td"
+include "triton/Dialect/TritonGPU/IR/TritonGPUEnums.td"
 
 // Set bits select warp and CTA coordinates that must be zero.
 def ThreadDomainAttr : TritonGPU_Attr<"ThreadDomain", "thread_domain"> {
@@ -926,18 +926,6 @@ for
   let extraClassDeclaration = extraDistributedDeclaration;
 
   let hasCustomAssemblyFormat = 1;
-}
-
-def TTG_MmacLayoutEnum : I32EnumAttr<
-    "MmacLayout", "HCU MMAC accumulator fragment layout",
-    [
-        I32EnumAttrCase<"MFMA", 0, "mfma">,
-        I32EnumAttrCase<"LEGACY", 1, "legacy">,
-        I32EnumAttrCase<"INTERLEAVE", 2, "interleave">,
-        I32EnumAttrCase<"TRANSPOSE", 3, "transpose">,
-        I32EnumAttrCase<"INTERLEAVE_TRANSPOSE", 4, "interleave_transpose">
-    ]> {
-  let cppNamespace = "::mlir::triton::gpu";
 }
 
 def AMDMfmaEncodingAttr : DistributedEncoding<"AMDMfmaEncoding", "amd_mfma_encoding", [MmaEncodingTrait]> {

@@ -581,9 +581,12 @@ void init_gluon_ir(py::module_ &m) {
              // gfx938 implements HCU MMAC rather than AMD MFMA. Keep the
              // existing AMDMFMALayout API and select its compatible fragment
              // layout when the caller did not request an HCU layout.
-             if (self.isHygonGfx938() && layout == ttg::MmacLayout::MFMA)
+             bool isMmacShape = instrShape.size() == 3 &&
+                                instrShape[0] == 16 && instrShape[1] == 16;
+             if (self.isHygonGfx938() && isMmacShape &&
+                 layout == ttg::MmacLayout::MFMA)
                layout = ttg::MmacLayout::LEGACY;
-             return ttg::AMDMfmaEncodingAttr::get(
+             return self.getChecked<ttg::AMDMfmaEncodingAttr>(
                  ctx, version, warpsPerCta, instrShape, transposed, cgaLayout,
                  tilesPerWarp, elementBitWidth, layout);
            })

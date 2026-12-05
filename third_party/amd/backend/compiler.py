@@ -27,6 +27,10 @@ _HYGON_DATA_LAYOUT = (
     "p9:192:256:256:32"
 )
 _HYGON_UNSUPPORTED_ADDRSPACE_RE = re.compile(r"addrspace\((?:1[0-5])\)")
+_HYGON_MMAC_INTRINSICS = {
+    "llvm.amdgcn.mfma.f32.16x16x16bf16.1k": "llvm.hcu.mmac.f32.16x16x16.bf16",
+    "llvm.amdgcn.mfma.f32.16x16x16f16": "llvm.hcu.mmac.f32.16x16x16.f16",
+}
 
 
 def _is_hygon_arch(arch: str) -> bool:
@@ -77,6 +81,18 @@ def _adapt_llir_for_hygon(llir: str) -> str:
     if num_target_triples != 1:
         raise RuntimeError(f"expected one LLVM target triple, found {num_target_triples}")
     llir = llir.replace("gfx942", "gfx938")
+    for amd_intrinsic, hcu_intrinsic in _HYGON_MMAC_INTRINSICS.items():
+        llir = llir.replace(amd_intrinsic, hcu_intrinsic)
+    mmac_lines = []
+    for line in llir.splitlines(keepends=True):
+        if "@llvm.hcu.mmac." in line:
+            line = line.replace(
+                ", i32 0, i32 0, i32 0)", ", i1 false, i1 false)"
+            ).replace(
+                ", i32 immarg, i32 immarg, i32 immarg)", ", i1, i1)"
+            )
+        mmac_lines.append(line)
+    llir = "".join(mmac_lines)
     # LLVM 24 adds the final argument type to the intrinsic mangling and uses
     # i32 for the buffer size. HCU LLVM 22 implements the same operation under
     # the older name with an i64 buffer-size argument.

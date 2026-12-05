@@ -1602,6 +1602,7 @@ Attribute AMDMfmaEncodingAttr::parse(AsmParser &parser, Type type) {
   bool isTransposed = false;
   SmallVector<unsigned> tilesPerWarp = {};
   unsigned elementBitWidth = 32;
+  unsigned mmacLayout = static_cast<unsigned>(MmacLayout::MFMA);
   Attribute cgaAttr = nullptr;
 
   for (const NamedAttribute &attr : dict) {
@@ -1634,6 +1635,10 @@ Attribute AMDMfmaEncodingAttr::parse(AsmParser &parser, Type type) {
       if (parseUInt(parser, attr, elementBitWidth, "elementBitWidth").failed())
         return {};
     }
+    if (attr.getName() == "mmacLayout") {
+      if (parseUInt(parser, attr, mmacLayout, "mmacLayout").failed())
+        return {};
+    }
   }
 
   std::optional<CGAEncodingAttr> CGALayout =
@@ -1646,7 +1651,8 @@ Attribute AMDMfmaEncodingAttr::parse(AsmParser &parser, Type type) {
 
   return parser.getChecked<AMDMfmaEncodingAttr>(
       parser.getContext(), version, warpsPerCTA, instrShape, isTransposed,
-      *CGALayout, tilesPerWarp, elementBitWidth);
+      *CGALayout, tilesPerWarp, elementBitWidth,
+      *symbolizeMmacLayout(mmacLayout));
 }
 
 void AMDMfmaEncodingAttr::print(AsmPrinter &printer) const {
@@ -1656,6 +1662,9 @@ void AMDMfmaEncodingAttr::print(AsmPrinter &printer) const {
           << ", instrShape = [" << getInstrShape() << "]";
 
   printer << ", isTransposed = " << getIsTransposed();
+
+  if (getMmacLayout() != MmacLayout::MFMA)
+    printer << ", mmacLayout = " << static_cast<uint32_t>(getMmacLayout());
 
   maybePrintCGALayout(printer, getCGALayout());
 
@@ -1674,7 +1683,8 @@ LogicalResult AMDMfmaEncodingAttr::verify(
     llvm::ArrayRef<unsigned int> warpsPerCTA,
     llvm::ArrayRef<unsigned int> instrShape, bool isTransposed,
     mlir::triton::gpu::CGAEncodingAttr,
-    llvm::ArrayRef<unsigned int> tilesPerWarp, unsigned elementBitWidth) {
+    llvm::ArrayRef<unsigned int> tilesPerWarp, unsigned elementBitWidth,
+    MmacLayout mmacLayout) {
   if (!(version == 0 || (version >= 2 && version <= 4))) {
     return emitError() << "version must be 0 or in the [2, 4] range";
   }
@@ -1690,6 +1700,10 @@ LogicalResult AMDMfmaEncodingAttr::verify(
 
   if (!(elementBitWidth == 32 || elementBitWidth == 64))
     return emitError() << "elementBitWidth must be 32 or 64";
+
+  if (mmacLayout != MmacLayout::MFMA &&
+      std::make_pair(mDim, nDim) != std::make_pair(16u, 16u))
+    return emitError() << "HCU MMAC layouts currently require a 16x16 instruction";
 
   return success();
 }

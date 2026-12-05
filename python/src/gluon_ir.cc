@@ -91,6 +91,7 @@ struct GluonOpBuilder : public TritonOpBuilder {
       : TritonOpBuilder(context), arch(arch) {}
 
   bool isRubin() const { return arch == "sm107"; }
+  bool isHygonGfx938() const { return StringRef(arch).starts_with("gfx938"); }
 
   // Construct an attribute or type while calling its verifier. Error messages
   // are intercepted and sent back to Python via a C++ exception.
@@ -269,7 +270,7 @@ py::object layoutToGluon(Attribute layout, bool isRubin = false) {
         amdMfma.getVersion(), toStdVector(amdMfma.getInstrShape()),
         amdMfma.getIsTransposed(), toStdVector(amdMfma.getWarpsPerCTA()),
         amdMfma.getElementBitWidth(), toStdVector(amdMfma.getTilesPerWarp()),
-        cgaBases);
+        cgaBases, static_cast<uint32_t>(amdMfma.getMmacLayout()));
   } else if (auto amdWmma = dyn_cast<ttg::AMDWmmaEncodingAttr>(layout)) {
     auto cgaBases = getCgaLayoutBases(amdWmma.getCGALayout());
     const auto &ctaLayout = amdWmma.getCtaLayout();
@@ -572,13 +573,19 @@ void init_gluon_ir(py::module_ &m) {
               std::vector<unsigned> &instrShape, bool transposed,
               std::vector<std::vector<int32_t>> &cgaBases,
               std::vector<unsigned> &tilesPerWarp,
-              unsigned elementBitWidth) -> Attribute {
+              unsigned elementBitWidth, unsigned mmacLayout) -> Attribute {
              auto ctx = self.getContext();
              unsigned rank = warpsPerCta.size();
              auto cgaLayout = buildCgaLayoutAttr(ctx, cgaBases, rank);
+             auto layout = *ttg::symbolizeMmacLayout(mmacLayout);
+             // gfx938 implements HCU MMAC rather than AMD MFMA. Keep the
+             // existing AMDMFMALayout API and select its compatible fragment
+             // layout when the caller did not request an HCU layout.
+             if (self.isHygonGfx938() && layout == ttg::MmacLayout::MFMA)
+               layout = ttg::MmacLayout::LEGACY;
              return ttg::AMDMfmaEncodingAttr::get(
                  ctx, version, warpsPerCta, instrShape, transposed, cgaLayout,
-                 tilesPerWarp, elementBitWidth);
+                 tilesPerWarp, elementBitWidth, layout);
            })
       .def("get_amd_wmma_layout",
            [](GluonOpBuilder &self, unsigned version, bool transposed,

@@ -27,6 +27,9 @@ class AMDMFMALayout(DistributedLayout):
         tiles_per_warp (Optional[List[int]]): The tile layout within a warp.
             Defaults to a unit tile layout, i.e., a single tile on all dimensions.
         cga_layout (Optional[List[List[int]]]): Bases describing CTA tiling.
+        mmac_layout (int): HCU MMAC fragment layout. ``0`` keeps the standard
+            AMD MFMA layout and is automatically mapped to the compatible
+            legacy MMAC layout on gfx938. ``1`` selects that layout explicitly.
 
     Current supported versions:
 
@@ -41,6 +44,7 @@ class AMDMFMALayout(DistributedLayout):
     element_bitwidth: Optional[int] = None
     tiles_per_warp: Optional[List[int]] = None
     cga_layout: List[List[int]] = field(default_factory=list)
+    mmac_layout: int = 0
 
     def __post_init__(self):
         super().__setattr__("version", _unwrap_if_constexpr(self.version))
@@ -50,6 +54,7 @@ class AMDMFMALayout(DistributedLayout):
         super().__setattr__("element_bitwidth", _unwrap_if_constexpr(self.element_bitwidth))
         super().__setattr__("tiles_per_warp", _unwrap_if_constexpr(self.tiles_per_warp))
         super().__setattr__("cga_layout", _unwrap_if_constexpr(self.cga_layout))
+        super().__setattr__("mmac_layout", _unwrap_if_constexpr(self.mmac_layout))
 
         if self.element_bitwidth is None:
             super().__setattr__("element_bitwidth", 32)
@@ -67,6 +72,7 @@ class AMDMFMALayout(DistributedLayout):
             self.cga_layout,
             self.tiles_per_warp,
             self.element_bitwidth,
+            self.mmac_layout,
         )
 
     def mangle(self) -> str:
@@ -77,7 +83,7 @@ class AMDMFMALayout(DistributedLayout):
             return "_".join(map(str, x))
 
         cga_layout = stringify(["~".join(map(str, vec)) for vec in self.cga_layout] if self.cga_layout else None)
-        return f"MFMA_{self.version}_{stringify(self.instr_shape)}_{self.transposed}_{stringify(self.warps_per_cta)}_{self.element_bitwidth}_{stringify(self.tiles_per_warp)}_{cga_layout}_MFMA"
+        return f"MFMA_{self.version}_{stringify(self.instr_shape)}_{self.transposed}_{stringify(self.warps_per_cta)}_{self.element_bitwidth}_{stringify(self.tiles_per_warp)}_{cga_layout}_{self.mmac_layout}_MFMA"
 
     def verify(self):
         assert self.version >= 2 and self.version <= 4, "version must be in the [2, 4] range"
@@ -85,6 +91,9 @@ class AMDMFMALayout(DistributedLayout):
         valid_shapes = [[32, 32], [16, 16], [64, 4], [4, 64]]
         assert self.instr_shape[0:2] in valid_shapes, f"invalid intrinsic shape {self.instr_shape}"
         assert self.element_bitwidth in [32, 64], "element bitwidth must be 32 or 64"
+        assert self.mmac_layout in range(5), "mmac_layout must be in the [0, 4] range"
+        if self.mmac_layout:
+            assert self.instr_shape[0:2] == [16, 16], "HCU MMAC layouts require a 16x16 instruction"
 
         rank = len(self.warps_per_cta)
         assert all(len(vec) == rank for vec in self.cga_layout), "cga_layout basis rank mismatch"
@@ -98,6 +107,7 @@ class AMDMFMALayout(DistributedLayout):
             self.element_bitwidth if self.element_bitwidth else None,
             tuple(self.tiles_per_warp) if self.tiles_per_warp else None,
             tuple(tuple(vec) for vec in self.cga_layout),
+            self.mmac_layout,
         ))
 
     @property

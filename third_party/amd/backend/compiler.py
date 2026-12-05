@@ -18,6 +18,15 @@ from pathlib import Path
 
 instrument = functools.partial(_instrument, backend="amd")
 
+_HYGON_DATA_LAYOUT = (
+    "e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-"
+    "p6:32:32-p7:160:256:256:32-p8:128:128:128:48-i64:64-v16:16-"
+    "v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-"
+    "v1024:1024-v2048:2048-n32:64-S32-A5-G1-ni:7:8:9-"
+    "p9:192:256:256:32"
+)
+_HYGON_UNSUPPORTED_ADDRSPACE_RE = re.compile(r"addrspace\((?:1[0-5])\)")
+
 
 def _is_hygon_arch(arch: str) -> bool:
     return arch.split(':')[0] == "gfx938"
@@ -42,6 +51,21 @@ def _get_hygon_clang_path() -> str:
 
 
 def _adapt_llir_for_hygon(llir: str) -> str:
+    # LLVM 24's AMDGPU data layout adds address spaces 10-15, which HCU LLVM
+    # 22 does not model. Refuse to silently reinterpret one of those pointers,
+    # then use the exact layout carried by HCU's gfx938 device bitcode.
+    unsupported_addrspace = _HYGON_UNSUPPORTED_ADDRSPACE_RE.search(llir)
+    if unsupported_addrspace is not None:
+        raise RuntimeError(f"HCU LLVM 22 does not support {unsupported_addrspace.group(0)}")
+    llir, num_data_layouts = re.subn(
+        r'^target datalayout = "[^"]+"$',
+        f'target datalayout = "{_HYGON_DATA_LAYOUT}"',
+        llir,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    if num_data_layouts != 1:
+        raise RuntimeError(f"expected one LLVM target data layout, found {num_data_layouts}")
     llir = llir.replace("gfx942", "gfx938")
     # LLVM 24 adds the final argument type to the intrinsic mangling and uses
     # i32 for the buffer size. HCU LLVM 22 implements the same operation under

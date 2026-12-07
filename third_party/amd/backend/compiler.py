@@ -31,6 +31,712 @@ _HYGON_MMAC_INTRINSICS = {
     "llvm.amdgcn.mfma.f32.16x16x16bf16.1k": "llvm.hcu.mmac.f32.16x16x16.bf16",
     "llvm.amdgcn.mfma.f32.16x16x16f16": "llvm.hcu.mmac.f32.16x16x16.f16",
 }
+_HYGON_DS_READ_M32X16_MARKER = "HCU_DS_READ_M32X16_B16_ALT $0, $4, $5"
+_HYGON_DS_READ_M32X16_DOT_A_MARKER = (
+    "HCU_DS_READ_M32X16_B16_ALT_DOT_A $0, $32, $33, $34"
+)
+_HYGON_DS_READ_M32X16_PACKED_A_MARKER = (
+    "HCU_DS_READ_M32X16_B16_ALT_PACKED_A "
+    + ", ".join(f"${index}" for index in range(21))
+)
+_HYGON_PACKED_MMAC_16X16_BF16_MARKER = (
+    "HCU_PACKED_MMAC_16X16_BF16 $0, $1, $2, $3, $4, $5, $6, $7, "
+    "$8, $9, $10, $11"
+)
+_HYGON_UNPACK_PACKED_B_MARKER = (
+    "HCU_UNPACK_PACKED_B " + ", ".join(f"${index}" for index in range(20))
+)
+
+
+def _lower_hygon_ds_read_markers(llir: str) -> str:
+    """Lower the gfx938 matrix-read prototype marker to the HCU intrinsic."""
+    marker = re.escape(_HYGON_DS_READ_M32X16_MARKER)
+    pattern = re.compile(
+        rf'^(?P<indent>\s*)(?P<result>%[-a-zA-Z$._0-9]+) = (?:tail )?call '
+        rf'\{{ i32, i32, i32, i32 \}} asm sideeffect "{marker}", '
+        r'"=&v,=&v,=&v,=&v,v,v"\(i32 (?P<base>[^,]+), i32 (?P<offset>[^)]+)\)'
+        r'[^\n]*$',
+        flags=re.MULTILINE,
+    )
+    count = 0
+
+    def lower(match):
+        nonlocal count
+        index = count
+        count += 1
+        indent = match.group("indent")
+        result = match.group("result")
+        base = match.group("base")
+        offset = match.group("offset")
+        stem = f"%hcu.dsread.{index}"
+        struct_ty = "{ i32, i32, i32, i32 }"
+        lines = [
+            f"{indent}{stem}.addr = add i32 {base}, {offset}",
+            f"{indent}{stem}.ptr = inttoptr i32 {stem}.addr to ptr addrspace(3)",
+            f"{indent}{stem}.vec = call <4 x i32> "
+            "@llvm.hcu.ds.read.m32x16.b16.alt.v4i32.p3("
+            f"ptr addrspace(3) {stem}.ptr, i32 0)",
+        ]
+        previous = "poison"
+        for element in range(4):
+            elem = f"{stem}.e{element}"
+            current = result if element == 3 else f"{stem}.s{element}"
+            lines.append(
+                f"{indent}{elem} = extractelement <4 x i32> {stem}.vec, i32 {element}"
+            )
+            lines.append(
+                f"{indent}{current} = insertvalue {struct_ty} {previous}, "
+                f"i32 {elem}, {element}"
+            )
+            previous = current
+        return "\n".join(lines)
+
+    llir = pattern.sub(lower, llir)
+
+    dot_marker = re.escape(_HYGON_DS_READ_M32X16_DOT_A_MARKER)
+    bf16_struct = "{ " + ", ".join(["bfloat"] * 32) + " }"
+    dot_pattern = re.compile(
+        rf'^(?P<indent>\s*)(?P<result>%[-a-zA-Z$._0-9]+) = (?:tail )?call '
+        rf'{re.escape(bf16_struct)} asm sideeffect "{dot_marker}", '
+        rf'"{re.escape(",".join(["=&v"] * 32 + ["v", "v", "v"]))}"'
+        r'\(i32 (?P<base>[^,]+), i32 (?P<address0>[^,]+), i32 (?P<address3>[^)]+)\)'
+        r'[^\n]*$',
+        flags=re.MULTILINE,
+    )
+
+    def lower_dot_a(match):
+        nonlocal count
+        index = count
+        count += 1
+        indent = match.group("indent")
+        result = match.group("result")
+        base = match.group("base")
+        address0 = match.group("address0")
+        address3 = match.group("address3")
+        stem = f"%hcu.dsread.{index}"
+        lines = []
+        values = []
+        for read in range(4):
+            address = address3 if read == 3 else address0
+            lines.extend([
+                f"{indent}{stem}.addr{read} = add i32 {base}, {address}",
+                f"{indent}{stem}.ptr{read} = inttoptr i32 {stem}.addr{read} to ptr addrspace(3)",
+                f"{indent}{stem}.vec{read} = call <4 x i32> "
+                "@llvm.hcu.ds.read.m32x16.b16.alt.v4i32.p3("
+                f"ptr addrspace(3) {stem}.ptr{read}, i32 {read * 64})",
+                f"{indent}{stem}.bf16{read} = bitcast <4 x i32> {stem}.vec{read} to <8 x bfloat>",
+            ])
+            for element in range(8):
+                value = f"{stem}.v{read}_{element}"
+                lines.append(
+                    f"{indent}{value} = extractelement <8 x bfloat> {stem}.bf16{read}, i32 {element}"
+                )
+                values.append(value)
+        previous = "poison"
+        for element, value in enumerate(values):
+            current = result if element == 31 else f"{stem}.s{element}"
+            lines.append(
+                f"{indent}{current} = insertvalue {bf16_struct} {previous}, "
+                f"bfloat {value}, {element}"
+            )
+            previous = current
+        return "\n".join(lines)
+
+    llir = dot_pattern.sub(lower_dot_a, llir)
+    packed_marker = re.escape(_HYGON_DS_READ_M32X16_PACKED_A_MARKER)
+    packed_struct = "{ " + ", ".join(["i32"] * 16) + " }"
+    packed_constraints = ",".join(["=&v"] * 16 + ["v"] * 5)
+    packed_pattern = re.compile(
+        rf'^(?P<indent>\s*)(?P<result>%[-a-zA-Z$._0-9]+) = (?:tail )?call '
+        rf'{re.escape(packed_struct)} asm sideeffect "{packed_marker}(?: offset:(?P<stage>\d+))?", '
+        rf'"{re.escape(packed_constraints)}"'
+        r'\(i32 (?P<base>[^,]+), i32 (?P<address0>[^,]+), '
+        r'i32 (?P<address1>[^,]+), i32 (?P<address2>[^,]+), '
+        r'i32 (?P<address3>[^)]+)\)'
+        r'[^\n]*$',
+        flags=re.MULTILINE,
+    )
+
+    def lower_packed_a(match):
+        nonlocal count
+        index = count
+        count += 1
+        indent = match.group("indent")
+        result = match.group("result")
+        base = match.group("base")
+        address0 = match.group("address0")
+        address3 = match.group("address3")
+        addresses = [address0, address0, address0, address3]
+        stage = int(match.group("stage") or 0)
+        immediate_offsets = [stage + read * 64 for read in range(4)]
+        stem = f"%hcu.dsread.{index}"
+        lines = []
+        values = []
+        for read in range(4):
+            lines.extend([
+                f"{indent}{stem}.addr{read} = add i32 {base}, {addresses[read]}",
+                f"{indent}{stem}.ptr{read} = inttoptr i32 {stem}.addr{read} to ptr addrspace(3)",
+                f"{indent}{stem}.vec{read} = call <4 x i32> "
+                "@llvm.hcu.ds.read.m32x16.b16.alt.v4i32.p3("
+                f"ptr addrspace(3) {stem}.ptr{read}, i32 {immediate_offsets[read]})",
+            ])
+            for element in range(4):
+                value = f"{stem}.v{read}_{element}"
+                lines.append(
+                    f"{indent}{value} = extractelement <4 x i32> "
+                    f"{stem}.vec{read}, i32 {element}"
+                )
+                values.append(value)
+        previous = "poison"
+        for element, value in enumerate(values):
+            current = result if element == 15 else f"{stem}.packed{element}"
+            lines.append(
+                f"{indent}{current} = insertvalue {packed_struct} {previous}, "
+                f"i32 {value}, {element}"
+            )
+            previous = current
+        return "\n".join(lines)
+
+    llir = packed_pattern.sub(lower_packed_a, llir)
+    if count:
+        declaration = (
+            "declare <4 x i32> "
+            "@llvm.hcu.ds.read.m32x16.b16.alt.v4i32.p3("
+            "ptr addrspace(3), i32 immarg)\n"
+        )
+        insert_at = llir.find("\nattributes #")
+        if insert_at < 0:
+            insert_at = llir.find("\n!llvm.")
+        if insert_at < 0:
+            llir += "\n" + declaration
+        else:
+            llir = llir[:insert_at] + "\n" + declaration + llir[insert_at:]
+    return llir
+
+
+def _lower_hygon_packed_mmac_markers(llir: str) -> str:
+    """Lower a packed gfx938 16x16x16 BF16 MMAC prototype marker."""
+    marker = re.escape(_HYGON_PACKED_MMAC_16X16_BF16_MARKER)
+    result_ty = r"\{ float, float, float, float \}"
+    constraints = re.escape(
+        "=&v,=&v,=&v,=&v,v,v,v,v,v,v,v,v"
+    )
+    pattern = re.compile(
+        rf'^(?P<indent>\s*)(?P<result>%[-a-zA-Z$._0-9]+) = (?:tail )?call '
+        rf'{result_ty} asm sideeffect "{marker}", "{constraints}"\('
+        r'i32 (?P<a0>[^,]+), i32 (?P<a1>[^,]+), '
+        r'i32 (?P<b0>[^,]+), i32 (?P<b1>[^,]+), '
+        r'float (?P<c0>[^,]+), float (?P<c1>[^,]+), '
+        r'float (?P<c2>[^,]+), float (?P<c3>[^)]+)\)'
+        r'[^\n]*$',
+        flags=re.MULTILINE,
+    )
+    count = 0
+
+    def lower(match):
+        nonlocal count
+        index = count
+        count += 1
+        indent = match.group("indent")
+        result = match.group("result")
+        stem = f"%hcu.packed.mmac.{index}"
+        lines = []
+
+        for operand in ("a", "b"):
+            vector = "poison"
+            for element in range(2):
+                current = f"{stem}.{operand}.i32.{element}"
+                lines.append(
+                    f"{indent}{current} = insertelement <2 x i32> {vector}, "
+                    f"i32 {match.group(f'{operand}{element}')}, i32 {element}"
+                )
+                vector = current
+            lines.append(
+                f"{indent}{stem}.{operand}.pair = bitcast <2 x i32> "
+                f"{vector} to <4 x i16>"
+            )
+
+        acc = "poison"
+        for element in range(4):
+            current = f"{stem}.acc.{element}"
+            lines.append(
+                f"{indent}{current} = insertelement <4 x float> {acc}, "
+                f"float {match.group(f'c{element}')}, i32 {element}"
+            )
+            acc = current
+        lines.append(
+            f"{indent}{stem}.result = call <4 x float> "
+            "@llvm.hcu.mmac.f32.16x16x16.bf16("
+            f"<4 x i16> {stem}.a.pair, <4 x i16> {stem}.b.pair, "
+            f"<4 x float> {acc}, i1 false, i1 false)"
+        )
+
+        struct_ty = "{ float, float, float, float }"
+        packed = "poison"
+        for element in range(4):
+            value = f"{stem}.value.{element}"
+            current = result if element == 3 else f"{stem}.packed.{element}"
+            lines.append(
+                f"{indent}{value} = extractelement <4 x float> "
+                f"{stem}.result, i32 {element}"
+            )
+            lines.append(
+                f"{indent}{current} = insertvalue {struct_ty} {packed}, "
+                f"float {value}, {element}"
+            )
+            packed = current
+        return "\n".join(lines)
+
+    llir = pattern.sub(lower, llir)
+    if count and "declare <4 x float> @llvm.hcu.mmac.f32.16x16x16.bf16" not in llir:
+        declaration = (
+            "declare <4 x float> @llvm.hcu.mmac.f32.16x16x16.bf16("
+            "<4 x i16>, <4 x i16>, <4 x float>, i1, i1)\n"
+        )
+        insert_at = llir.find("\nattributes #")
+        if insert_at < 0:
+            insert_at = llir.find("\n!llvm.")
+        if insert_at < 0:
+            llir += "\n" + declaration
+        else:
+            llir = llir[:insert_at] + "\n" + declaration + llir[insert_at:]
+    return llir
+
+
+def _lower_hygon_unpack_packed_b_markers(llir: str) -> str:
+    """Expose four packed B operands as one regular DotOperand for validation."""
+    result_ty = r"\{ " + ", ".join(["bfloat"] * 16) + r" \}"
+    constraints = re.escape(",".join(["=&v"] * 16 + ["v"] * 4))
+    pattern = re.compile(
+        rf'^(?P<indent>\s*)(?P<result>%[-a-zA-Z$._0-9]+) = (?:tail )?call '
+        rf'(?P<result_ty>{result_ty}) asm sideeffect "HCU_UNPACK_PACKED_B [^"]+", "{constraints}"\('
+        r'(?P<args>[^\n]+)\)[^\n]*$',
+        flags=re.MULTILINE,
+    )
+    count = 0
+
+    def lower(match):
+        nonlocal count
+        index = count
+        count += 1
+        indent = match.group("indent")
+        result = match.group("result")
+        args = [arg.strip() for arg in match.group("args").split(",")]
+        if len(args) != 4:
+            raise RuntimeError(f"packed B unpack expected 4 args, found {len(args)}")
+        values = []
+        lines = []
+        stem = f"%hcu.unpack.b.{index}"
+        for operand, arg in enumerate(args):
+            ty, separator, value = arg.partition(" ")
+            if not separator or ty != "i64":
+                raise RuntimeError(f"packed B unpack expected i64, found {arg!r}")
+            vector = f"{stem}.vec.{operand}"
+            lines.append(f"{indent}{vector} = bitcast i64 {value} to <4 x bfloat>")
+            for element in range(4):
+                scalar = f"{stem}.value.{operand}.{element}"
+                lines.append(
+                    f"{indent}{scalar} = extractelement <4 x bfloat> {vector}, i32 {element}"
+                )
+                values.append(scalar)
+        struct_ty = "{ " + ", ".join(["bfloat"] * 16) + " }"
+        previous = "poison"
+        for element, value in enumerate(values):
+            current = result if element == 15 else f"{stem}.result.{element}"
+            lines.append(
+                f"{indent}{current} = insertvalue {struct_ty} {previous}, "
+                f"bfloat {value}, {element}"
+            )
+            previous = current
+        return "\n".join(lines)
+
+    return pattern.sub(lower, llir)
+
+
+def _lower_hygon_packed_mmac_tile_markers(llir: str) -> str:
+    """Lower packed gfx938 MMAC tile markers without scalarizing operands."""
+    float_struct = r"\{ float(?:, float)+ \}"
+    pattern = re.compile(
+        rf'^(?P<indent>\s*)(?P<result>%[-a-zA-Z$._0-9]+) = (?:tail )?call '
+        rf'(?P<result_ty>{float_struct}) asm sideeffect '
+        r'"HCU_PACKED(?P<mode>_AB3A|_AB3|_AB|_A)?_MMAC_TILE_M(?P<rep_m>\d+)_N(?P<rep_n>\d+) [^"]+", '
+        r'"[=&v0-9,]+"\((?P<args>[^\n]+)\)[^\n]*$',
+        flags=re.MULTILINE,
+    )
+    count = 0
+
+    def lower(match):
+        nonlocal count
+        index = count
+        count += 1
+        indent = match.group("indent")
+        result = match.group("result")
+        result_ty = match.group("result_ty")
+        rep_m = int(match.group("rep_m"))
+        rep_n = int(match.group("rep_n"))
+        mode = match.group("mode")
+        regular_b = mode == "_A"
+        packed_b64 = mode in ("_AB", "_AB3", "_AB3A")
+        num_acc = rep_m * rep_n * 4
+        args = [arg.strip() for arg in match.group("args").split(",")]
+        num_a = rep_m * 2
+        num_b = rep_n * (4 if regular_b else 1 if packed_b64 else 2)
+        expected = num_a + num_b + num_acc
+        if len(args) != expected:
+            raise RuntimeError(
+                f"packed MMAC M{rep_m} N{rep_n} expected {expected} args, "
+                f"found {len(args)}"
+            )
+
+        def value(arg, expected_ty):
+            ty, separator, operand = arg.partition(" ")
+            if not separator or ty != expected_ty:
+                raise RuntimeError(
+                    f"packed MMAC expected {expected_ty} operand, found {arg!r}"
+                )
+            return operand
+
+        a = [value(arg, "i32") for arg in args[:num_a]]
+        b_type = "bfloat" if regular_b else "i64" if packed_b64 else "i32"
+        b = [value(arg, b_type) for arg in args[num_a:num_a + num_b]]
+        c = [value(arg, "float") for arg in args[num_a + num_b:]]
+        # SCF-to-LLVM currently scalarizes a loop-carried distributed tensor
+        # with its four physical register groups in reverse order.  The TTGIR
+        # iter_args/yield order is correct, but the packed marker sees the
+        # reversed %.pn* phi list.  Restore the native gfx938 fragment order at
+        # this lowering boundary instead of materializing moves in the kernel.
+        loop_carried = packed_b64 and any(operand.startswith("%.pn") for operand in a)
+        if loop_carried:
+            group_size = len(a) // 4
+            a = [
+                a[group * group_size + element]
+                for group in range(3, -1, -1)
+                for element in range(group_size)
+            ]
+            b = list(reversed(b))
+        stem = f"%hcu.packed.tile.{index}"
+        lines = []
+
+        def make_operand(name, values, rep):
+            vectors = []
+            for tile in range(rep):
+                vector = "poison"
+                for element in range(2):
+                    current = f"{stem}.{name}.{tile}.i32.{element}"
+                    lines.append(
+                        f"{indent}{current} = insertelement <2 x i32> {vector}, "
+                        f"i32 {values[tile * 2 + element]}, i32 {element}"
+                    )
+                    vector = current
+                packed = f"{stem}.{name}.{tile}.packed"
+                lines.append(
+                    f"{indent}{packed} = bitcast <2 x i32> {vector} to <4 x i16>"
+                )
+                vectors.append(packed)
+            return vectors
+
+        a_vectors = make_operand("a", a, rep_m)
+        if packed_b64:
+            b_vectors = []
+            for tile in range(rep_n):
+                lo = f"{stem}.b.{tile}.lo"
+                hi_shift = f"{stem}.b.{tile}.hi.shift"
+                hi = f"{stem}.b.{tile}.hi"
+                pair0 = f"{stem}.b.{tile}.pair.0"
+                pair1 = f"{stem}.b.{tile}.pair.1"
+                packed = f"{stem}.b.{tile}.packed"
+                lines.append(f"{indent}{lo} = trunc i64 {b[tile]} to i32")
+                lines.append(f"{indent}{hi_shift} = lshr i64 {b[tile]}, 32")
+                lines.append(f"{indent}{hi} = trunc i64 {hi_shift} to i32")
+                lines.append(
+                    f"{indent}{pair0} = insertelement <2 x i32> poison, "
+                    f"i32 {lo}, i32 0"
+                )
+                lines.append(
+                    f"{indent}{pair1} = insertelement <2 x i32> {pair0}, "
+                    f"i32 {hi}, i32 1"
+                )
+                lines.append(
+                    f"{indent}{packed} = bitcast <2 x i32> {pair1} to <4 x i16>"
+                )
+                b_vectors.append(packed)
+        elif regular_b:
+            b_vectors = []
+            for tile in range(rep_n):
+                vector = "poison"
+                for element in range(4):
+                    current = f"{stem}.b.{tile}.bf16.{element}"
+                    lines.append(
+                        f"{indent}{current} = insertelement <4 x bfloat> {vector}, "
+                        f"bfloat {b[tile * 4 + element]}, i32 {element}"
+                    )
+                    vector = current
+                packed = f"{stem}.b.{tile}.packed"
+                lines.append(
+                    f"{indent}{packed} = bitcast <4 x bfloat> {vector} to <4 x i16>"
+                )
+                b_vectors.append(packed)
+        else:
+            b_vectors = make_operand("b", b, rep_n)
+        results = [None] * num_acc
+        acc_vectors = []
+        for tile in range(rep_m * rep_n):
+            acc = "poison"
+            for element in range(4):
+                current = f"{stem}.acc.{tile}.{element}"
+                lines.append(
+                    f"{indent}{current} = insertelement <4 x float> {acc}, "
+                    f"float {c[tile * 4 + element]}, i32 {element}"
+                )
+                acc = current
+            acc_vectors.append(acc)
+        # The vendor packed-AB path loads the first MMAC operand from the
+        # logical RHS and the second operand from the logical LHS.  Its eight
+        # first-operand fragments therefore span output N, while the four
+        # second-operand fragments span output M.  Preserve the regular
+        # AMDMFMALayout accumulator order (M-major, then N) by reversing the
+        # fragment nesting only for this path.
+        if (packed_b64 and rep_m == 8 and rep_n == 4
+                and os.environ.get("TRITON_HYGON_MMAC_VENDOR_ORDER") == "1"):
+            # With the native gfx938 packed-A fragment, logical M fragments
+            # allocate as [140, 142, 136, 138, 128, 130, 132, 134].  Visit
+            # them in physical-register order to match the vendor MMAC issue
+            # sequence and avoid asymmetric operand-port conflicts.
+            m_order = (4, 5, 6, 7, 2, 3, 0, 1)
+            n_order = (3, 2, 1, 0)
+            tile_coordinates = (
+                (m, n) for n in n_order for m in m_order
+            )
+        else:
+            tile_coordinates = (
+                ((m, n) for n in range(rep_n) for m in range(rep_m))
+                if packed_b64
+                else ((m, n) for m in range(rep_m) for n in range(rep_n))
+            )
+        fixed_registers = os.environ.get("TRITON_HYGON_MMAC_FIXED_REGS") == "1"
+        two_n = mode == "_AB" and rep_n == 2 and fixed_registers
+        if (packed_b64 and rep_m == 8 and (rep_n == 4 or two_n)
+                and os.environ.get("TRITON_HYGON_MMAC_TILE_ASM") == "1"):
+            # The aggregate result slots currently allocate to physical
+            # accumulator groups in this order.  Bind logical tiles to those
+            # slots so the emitted MMACs match the tuned gfx938 sequence:
+            # destination v0..v127, A v128..v143, then B v160..v167.
+            tiles = rep_m * rep_n
+            physical_output_slots = (
+                tuple(range(tiles)) if fixed_registers else (
+                    30, 28, 26, 24, 22, 20, 18, 16,
+                    14, 12, 10, 8, 6, 4, 2, 0,
+                    31, 29, 27, 25, 23, 21, 19, 17,
+                    15, 13, 11, 9, 7, 5, 3, 1,
+                )
+            )
+            physical_m_order = (
+                tuple(range(8)) if fixed_registers else (0, 1, 6, 7, 2, 3, 4, 5)
+            )
+            physical_n_order = range(rep_n - 1, -1, -1)
+            coordinates = [
+                (m, n) for n in physical_n_order for m in physical_m_order
+            ]
+            storage_to_tile = [None] * tiles
+            asm_lines = []
+            set_priority = os.environ.get("TRITON_HYGON_MMAC_TILE_SETPRIO") == "1"
+            priority_at = int(os.environ.get("TRITON_HYGON_MMAC_TILE_SETPRIO_AT", "0"))
+            if not 0 <= priority_at < tiles:
+                raise ValueError("TRITON_HYGON_MMAC_TILE_SETPRIO_AT must be in [0, 31]")
+            for instruction, (output_slot, (m, n)) in enumerate(
+                    zip(physical_output_slots, coordinates)):
+                tile = n * rep_m + m
+                storage_to_tile[output_slot] = tile
+                asm_lines.append(
+                    "v_mmac_f32_16x16x16_bf16 "
+                    f"${output_slot}, ${tiles + m}, ${tiles + rep_m + n}, "
+                    f"${output_slot}"
+                )
+                if set_priority and instruction == priority_at:
+                    asm_lines.append("s_setprio 1")
+            if set_priority:
+                asm_lines.append("s_setprio 0")
+            asm_text = r"\0A".join(asm_lines)
+            asm_result_ty = "{ " + ", ".join(["<4 x float>"] * tiles) + " }"
+            if fixed_registers:
+                a_bank = index % (3 if mode in ("_AB3", "_AB3A") else 2)
+                b_bank = index % (3 if mode == "_AB3" else 2)
+                a_base = (128, 144, 176)[a_bank]
+                b_base = (160, 168, 192)[b_bank]
+                if two_n:
+                    # M128/N256 over eight waves holds half the per-wave
+                    # accumulator, still keeping the operands in two banks.
+                    a_base = 64 + a_bank * 16
+                    b_base = 96 + b_bank * 4
+                output_constraints = [
+                    f"=&{{v[{4 * slot}:{4 * slot + 3}]}}"
+                    for slot in range(tiles)
+                ]
+                a_constraints = [
+                    f"{{v[{a_base + 2 * m}:{a_base + 2 * m + 1}]}}"
+                    for m in range(rep_m)
+                ]
+                b_constraints = [
+                    f"{{v[{b_base + 2 * (rep_n - 1 - n)}:"
+                    f"{b_base + 2 * (rep_n - 1 - n) + 1}]}}"
+                    for n in range(rep_n)
+                ]
+            else:
+                output_constraints = ["=&v"] * tiles
+                a_constraints = ["v"] * rep_m
+                b_constraints = ["v"] * rep_n
+            constraints = ",".join(
+                output_constraints + a_constraints + b_constraints
+                + [str(tile) for tile in range(tiles)]
+            )
+            asm_args = (
+                [f"<4 x i16> {operand}" for operand in a_vectors]
+                + [f"<4 x i16> {operand}" for operand in b_vectors]
+                + [
+                    f"<4 x float> {acc_vectors[storage_to_tile[output_slot]]}"
+                    for output_slot in range(tiles)
+                ]
+            )
+            asm_result = f"{stem}.mma.tile"
+            lines.append(
+                f'{indent}{asm_result} = call {asm_result_ty} asm sideeffect '
+                f'"{asm_text}", "{constraints}"({", ".join(asm_args)})'
+            )
+            for output_slot in range(tiles):
+                tile = storage_to_tile[output_slot]
+                mma = f"{stem}.mma.{tile}"
+                lines.append(
+                    f"{indent}{mma} = extractvalue {asm_result_ty} "
+                    f"{asm_result}, {output_slot}"
+                )
+                for element in range(4):
+                    scalar = f"{stem}.value.{tile}.{element}"
+                    lines.append(
+                        f"{indent}{scalar} = extractelement <4 x float> {mma}, "
+                        f"i32 {element}"
+                    )
+                    results[tile * 4 + element] = scalar
+        else:
+            for m, n in tile_coordinates:
+                tile = n * rep_m + m if packed_b64 else m * rep_n + n
+                acc = acc_vectors[tile]
+                mma = f"{stem}.mma.{tile}"
+                if os.environ.get("TRITON_HYGON_MMAC_INLINE_ASM") == "1":
+                    lines.append(
+                        f'{indent}{mma} = call <4 x float> asm sideeffect '
+                        '"v_mmac_f32_16x16x16_bf16 $0, $1, $2, $3", '
+                        '"=v,v,v,0"('
+                        f"<4 x i16> {a_vectors[m]}, <4 x i16> {b_vectors[n]}, "
+                        f"<4 x float> {acc})"
+                    )
+                else:
+                    lines.append(
+                        f"{indent}{mma} = call <4 x float> "
+                        "@llvm.hcu.mmac.f32.16x16x16.bf16("
+                        f"<4 x i16> {a_vectors[m]}, <4 x i16> {b_vectors[n]}, "
+                        f"<4 x float> {acc}, i1 false, i1 false)"
+                    )
+                for element in range(4):
+                    scalar = f"{stem}.value.{tile}.{element}"
+                    lines.append(
+                        f"{indent}{scalar} = extractelement <4 x float> {mma}, "
+                        f"i32 {element}"
+                    )
+                    results[tile * 4 + element] = scalar
+
+        packed = "poison"
+        for element, scalar in enumerate(results):
+            current = result if element == len(results) - 1 else f"{stem}.result.{element}"
+            lines.append(
+                f"{indent}{current} = insertvalue {result_ty} {packed}, "
+                f"float {scalar}, {element}"
+            )
+            packed = current
+        return "\n".join(lines)
+
+    llir = pattern.sub(lower, llir)
+    if count and "declare <4 x float> @llvm.hcu.mmac.f32.16x16x16.bf16" not in llir:
+        declaration = (
+            "declare <4 x float> @llvm.hcu.mmac.f32.16x16x16.bf16("
+            "<4 x i16>, <4 x i16>, <4 x float>, i1, i1)\n"
+        )
+        insert_at = llir.find("\nattributes #")
+        if insert_at < 0:
+            insert_at = llir.find("\n!llvm.")
+        if insert_at < 0:
+            llir += "\n" + declaration
+        else:
+            llir = llir[:insert_at] + "\n" + declaration + llir[insert_at:]
+    return llir
+
+
+def _lower_hygon_structured_dtl_diag(llir: str) -> str:
+    """Prototype a register-allocated structured direct-to-LDS load."""
+    make_pattern = re.compile(
+        r"^(?P<indent>\s*)(?P<desc>%[-a-zA-Z$._0-9]+) = (?:tail )?call "
+        r"ptr addrspace\(8\) @llvm\.amdgcn\.make\.buffer\.rsrc\.p8\.p1\("
+        r"ptr addrspace\(1\) (?P<base>[^,]+), i16 0, i64 (?P<bound>[^,]+), "
+        r"i32 (?P<flags>[^)]+)\)(?P<suffix>.*)$",
+        flags=re.MULTILINE,
+    )
+    descriptor = make_pattern.search(llir)
+    if descriptor is None:
+        raise RuntimeError("structured DTL diagnostic could not find the input descriptor")
+    desc = descriptor.group("desc")
+    replacement = descriptor.group(0).replace("i16 0,", "i16 8192,", 1)
+    llir = llir[:descriptor.start()] + replacement + llir[descriptor.end():]
+
+    raw_name = "llvm.amdgcn.raw.ptr.buffer.load.async.lds"
+    struct_name = "llvm.amdgcn.struct.ptr.buffer.load.async.lds"
+    call_pattern = re.compile(
+        rf"^(?P<indent>\s*)(?P<tail>tail )?call void @{re.escape(raw_name)}\("
+        rf"ptr addrspace\(8\) {re.escape(desc)}, "
+        r"ptr addrspace\(3\) (?P<dst>[^,]+), i32 (?P<width>[^,]+), "
+        r"i32 (?P<voffset>[^,]+), i32 (?P<soffset>[^,]+), "
+        r"i32 (?P<imm>[^,]+), i32 (?P<aux>[^)]+)\)(?P<suffix>.*)$",
+        flags=re.MULTILINE,
+    )
+    count = 0
+
+    def lower_call(match):
+        nonlocal count
+        index = count
+        count += 1
+        indent = match.group("indent")
+        idx = f"%hygon.struct.idx.{index}"
+        offset_base = f"%hygon.struct.offset.base.{index}"
+        offset = f"%hygon.struct.offset.{index}"
+        lines = [
+            f"{indent}{idx} = lshr i32 {match.group('voffset')}, 13",
+            f"{indent}{offset_base} = and i32 {match.group('voffset')}, 8191",
+        ]
+        soffset = match.group("soffset")
+        if soffset == "0":
+            offset = offset_base
+        else:
+            lines.append(f"{indent}{offset} = add i32 {offset_base}, {soffset}")
+        lines.append(
+            f"{indent}{match.group('tail') or ''}call void @{struct_name}("
+            f"ptr addrspace(8) {desc}, ptr addrspace(3) {match.group('dst')}, "
+            f"i32 {match.group('width')}, i32 {idx}, i32 {offset}, i32 0, "
+            f"i32 {match.group('imm')}, i32 {match.group('aux')})"
+            f"{match.group('suffix')}"
+        )
+        return "\n".join(lines)
+
+    llir = call_pattern.sub(lower_call, llir)
+    if count == 0:
+        raise RuntimeError("structured DTL diagnostic found no loads for the descriptor")
+    declaration = (
+        f"declare void @{struct_name}(ptr addrspace(8) readonly captures(none), "
+        "ptr addrspace(3) writeonly captures(none), i32 immarg, i32, i32, i32, "
+        "i32 immarg, i32 immarg) #3\n"
+    )
+    insert_at = llir.find(f"declare void @{raw_name}")
+    if insert_at < 0:
+        raise RuntimeError("structured DTL diagnostic could not find the raw declaration")
+    llir = llir[:insert_at] + declaration + llir[insert_at:]
+    return llir
 
 
 def _is_hygon_arch(arch: str) -> bool:
@@ -81,6 +787,10 @@ def _adapt_llir_for_hygon(llir: str) -> str:
     if num_target_triples != 1:
         raise RuntimeError(f"expected one LLVM target triple, found {num_target_triples}")
     llir = llir.replace("gfx942", "gfx938")
+    llir = _lower_hygon_ds_read_markers(llir)
+    llir = _lower_hygon_packed_mmac_markers(llir)
+    llir = _lower_hygon_unpack_packed_b_markers(llir)
+    llir = _lower_hygon_packed_mmac_tile_markers(llir)
     for amd_intrinsic, hcu_intrinsic in _HYGON_MMAC_INTRINSICS.items():
         llir = llir.replace(amd_intrinsic, hcu_intrinsic)
     mmac_lines = []
@@ -98,6 +808,19 @@ def _adapt_llir_for_hygon(llir: str) -> str:
     # the older name with an i64 buffer-size argument.
     llir = llir.replace("llvm.amdgcn.make.buffer.rsrc.p8.p1.i32", "llvm.amdgcn.make.buffer.rsrc.p8.p1")
     llir = llir.replace("i16 0, i32 2147483646, i32 159744", "i16 0, i64 2147483646, i32 159744")
+    llir = re.sub(
+        r"(call ptr addrspace\(8\) @llvm\.amdgcn\.make\.buffer\.rsrc\.p8\.p1\("
+        r"ptr addrspace\(1\) [^,]+, i16 0, )i32 ([^,]+)(, i32 159744\))",
+        r"\1i64 \2\3",
+        llir,
+    )
+    if os.environ.get("TRITON_HYGON_STRUCTURED_DTL_LLIR_DIAG") == "1":
+        llir = _lower_hygon_structured_dtl_diag(llir)
+    if os.environ.get("TRITON_HYGON_VENDOR_RSRC_CONFIG") == "1":
+        # The tuned gfx938 BLAS kernel uses an unformatted buffer resource
+        # descriptor with config word 0x20000.  Keep this diagnostic opt-in
+        # until its cache and bounds behavior has been validated broadly.
+        llir = llir.replace(", i32 159744)", ", i32 131072)")
     llir = llir.replace("ptr addrspace(1) readnone, i16, i32, i32)",
                         "ptr addrspace(1) readnone, i16, i64, i32)")
     # LLVM 24 alias-scope domains carry a self-reference flag which predates

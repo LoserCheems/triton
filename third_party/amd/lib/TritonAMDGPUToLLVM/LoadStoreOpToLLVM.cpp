@@ -1001,6 +1001,51 @@ struct BufferLoadToLocalOpConversion
     auto freeVarMasks = getFreeVariableMasks(ptrType);
     Value threadPred = emitRedundantThreadPredicateNonNull(
         freeVarMasks, rewriter, loc, targetInfo);
+
+    // BW1100's 256x16 and 16x256 packed-MMAC staging layouts are populated by
+    // one 128-bit buffer load per lane.  m0's high bits perform the same LDS
+    // transpose used by the vendor kernel, while the low bits select the
+    // warp's 1 KiB slice.  Model this explicitly because generic GFX9
+    // direct-to-LDS lowering only understands plain coalesced writes.
+    if (targetInfo.getBaseArch() == "gfx938" &&
+        isa<SharedLinearEncodingAttr>(dstEnc) && !llMask && !llOther &&
+        vec == 8 && dstTy.getRank() == 2 &&
+        ((dstTy.getShape()[0] == 256 && dstTy.getShape()[1] == 16) ||
+         (dstTy.getShape()[0] == 16 && dstTy.getShape()[1] == 256))) {
+      auto smemObj = LLVM::getSharedMemoryObjectFromStruct(
+          loc, llDst, resElemTy, rewriter);
+      Value dstBase = smemObj.getShmemAffineBase(loc, rewriter, dstTy);
+      auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
+      (void)laneId;
+
+      Value warpOffset = b.mul(warpId, b.i32_val(512));
+      Value warpBase = b.gep(dstBase.getType(), resElemTy, dstBase, warpOffset);
+      Value m0 = b.ptrtoint(i32_ty, warpBase);
+      if (dstTy.getShape()[0] == 256) {
+        Value transposeMode =
+            b.shl(b.and_(warpId, b.i32_val(1)), b.i32_val(18));
+        m0 = b.or_(m0, transposeMode);
+      } else {
+        Value transposeMode =
+            b.shl(b.and_(warpId, b.i32_val(3)), b.i32_val(16));
+        m0 = b.or_(m0, transposeMode);
+      }
+      Value dst = b.inttoptr(dstBase.getType(), m0);
+      auto vecTy = VectorType::get({8}, resElemTy);
+      Value byteWidth = b.i32_val(16);
+      auto bufferLoadToLds = bufferEmitter.emitLoadToLds(
+          vecTy, byteWidth, rsrcDesc, offsetElems.front(), soffsetBytes, dst,
+          threadPred, *aux);
+      if (targetInfo.requiresAliasInfoForAsyncOps())
+        AMD::addAsyncCopyAliasScope(bufferLoadToLds);
+
+      Value zero = LLVM::ConstantOp::create(
+          rewriter, loc, IntegerType::get(op.getContext(), 32),
+          rewriter.getI32IntegerAttr(0));
+      rewriter.replaceOp(op, zero);
+      return success();
+    }
+
     bool masksViaLdsAddress =
         AMD::bufferLoadToLdsMasksViaLdsAddress(ptrType, hasOther);
 

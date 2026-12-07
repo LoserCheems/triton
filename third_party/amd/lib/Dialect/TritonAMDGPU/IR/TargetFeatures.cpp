@@ -183,6 +183,12 @@ TargetFeatures::queryLDSTransLoadParams(int bitWidth) const {
 bool TargetFeatures::supportsDirectToLdsScatter() const { return isCDNA5(); }
 
 bool TargetFeatures::supportsDirectToLdsLoadBitWidth(int bitWidth) const {
+  // BW1100 implements the 128-bit buffer_load_dwordx4-to-LDS form used by
+  // DTK's tuned GEMM kernels even though gfx938 is classified as CDNA3 for
+  // the rest of the upstream programming model.
+  if (StringRef(baseArch).split(':').first == "gfx938")
+    return llvm::is_contained({128, 32}, bitWidth);
+
   switch (getISAFamily()) {
   case ISAFamily::CDNA3:
     // Disable 8 and 16 bits because they get extended to 32 bit.

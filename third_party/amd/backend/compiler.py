@@ -2,6 +2,7 @@ from triton.backends.compiler import BaseBackend, GPUTarget, Language
 from triton._C.libtriton import ir, passes, llvm, amd
 from triton import knobs
 from triton._instrumentation import instrument as _instrument, is_enabled
+from .gfx938_gemm_schedule import lower_hygon_gemm_schedule
 from dataclasses import dataclass
 import ctypes
 from typing import Any, Dict, Tuple
@@ -828,28 +829,37 @@ def _adapt_llir_for_hygon(llir: str) -> str:
     return llir.replace('!"amdg.AsyncOps", i1 false, ', '!"amdg.AsyncOps", ')
 
 
-def _compile_hygon_amdgcn(llir: str, target_triple: str) -> str:
+def _compile_hygon_amdgcn(llir: str, target_triple: str,
+                          mllvm_options: Tuple[Tuple[str, str], ...]) -> str:
+    dump_llir = os.environ.get("TRITON_HYGON_DUMP_LLIR")
+    if dump_llir:
+        Path(dump_llir).write_text(llir)
     with tempfile.TemporaryDirectory() as tmp_dir:
         llir_file = Path(tmp_dir) / "kernel.ll"
         asm_file = Path(tmp_dir) / "kernel.s"
         llir_file.write_text(llir)
-        subprocess.run(
-            [
+        opt_level = os.environ.get("TRITON_HYGON_CLANG_OPT_LEVEL", "3")
+        if opt_level not in {"0", "1", "2", "3", "s", "z"}:
+            raise ValueError(f"invalid TRITON_HYGON_CLANG_OPT_LEVEL={opt_level!r}")
+        command = [
                 _get_hygon_clang_path(),
                 "-x", "ir",
                 "-target", target_triple,
                 "-mcpu=gfx938:xnack-",
-                "-O3",
+                f"-O{opt_level}",
                 "-mllvm=-support-768-vgprs=true",
                 "-mllvm=-enable-hcu-approx-func-fp-math=true",
                 "-mllvm=-hcu-update-wait-by-reverse-search=true",
+        ]
+        command.extend(f"-mllvm=-{name}={value}" for name, value in mllvm_options)
+        command.extend([
                 str(llir_file),
                 "-S",
                 "-o", str(asm_file),
-            ],
-            check=True,
-        )
-        return asm_file.read_text()
+        ])
+        subprocess.run(command, check=True)
+        amdgcn = asm_file.read_text()
+        return lower_hygon_gemm_schedule(amdgcn)
 
 
 def _assemble_hygon_hsaco(amdgcn: str, target_triple: str) -> bytes:
@@ -1266,6 +1276,10 @@ class HIPOptions:
     # pins next to the moved MFMAs.
     schedule_hint: str = ''
 
+    # Experimental: run Triton's AMD loop scheduler/pipeliner on Gluon IR.
+    # Gluon normally relies on explicit pipelines and skips these passes.
+    gluon_auto_pipeline: bool = False
+
     # Experimental: intended for development and debugging; may change or be removed without notice.
     # Comma-separated LLVM function attributes; bare names are emitted as valueless attributes.
     # Example: llvm_fn_attrs="amdgpu-sched-strategy=iterative-ilp,noinline"
@@ -1276,6 +1290,11 @@ class HIPOptions:
     # bare names are set to true. Option names omit the leading dash.
     # Example: llvm_cl_opts="amdgpu-use-amdgpu-trackers,unroll-threshold=150"
     llvm_cl_opts: str | Tuple[Tuple[str, str], ...] = ""
+
+    # Experimental: LLVM options forwarded only to the external HCU clang
+    # codegen used by gfx938. This is separate from llvm_cl_opts because DTK
+    # exposes target-specific options that upstream LLVM does not recognize.
+    hygon_clang_mllvm: str | Tuple[Tuple[str, str], ...] = ""
 
     def __post_init__(self):
         if self.wgp_cu_mode not in ("wgp", "cu"):
@@ -1297,6 +1316,8 @@ class HIPOptions:
 
         object.__setattr__(self, 'llvm_fn_attrs', _parse_llvm_key_values(self.llvm_fn_attrs))
         object.__setattr__(self, 'llvm_cl_opts', _parse_llvm_key_values(self.llvm_cl_opts, bare_value="true"))
+        object.__setattr__(self, 'hygon_clang_mllvm',
+                           _parse_llvm_key_values(self.hygon_clang_mllvm, bare_value="true"))
 
         extern_libs = {} if self.extern_libs is None else dict(self.extern_libs)
         for lib in ["ocml", "ockl"]:
@@ -1504,6 +1525,9 @@ class HIPBackend(BaseBackend):
         passes.ttir.add_loop_aware_cse(pm)
         passes.gluon.add_canonicalizer(pm)
         passes.ttir.add_loop_unroll(pm)
+        if options.gluon_auto_pipeline:
+            amd.passes.ttgpuir.add_schedule_loops(pm, options.num_stages)
+            amd.passes.ttgpuir.add_pipeline(pm, False, False)
         passes.ttgpuir.add_combine_tensor_select_and_if(pm)
         if is_enabled(options, "fpsan") and is_fpsan_supported(options.base_arch):
             passes.common.add_symbol_dce(pm)
@@ -1715,8 +1739,11 @@ class HIPBackend(BaseBackend):
                     kernel_fn.remove_fn_attr(attr)
 
         # Opt-in MFMA scheduler, see the schedule_hint option (validated in parse_options).
-        if options.schedule_hint == "mfma-schedule" and options.arch in ("gfx942", "gfx950"):
-            amd.add_mfma_mem_schedule_pass(kernel_fn, options.arch)
+        if options.schedule_hint == "mfma-schedule" and options.arch in ("gfx938", "gfx942", "gfx950"):
+            # gfx938 follows the gfx942/CDNA3 execution and LDS throughput
+            # model while LLVM lowering still uses upstream gfx942 intrinsics.
+            schedule_arch = "gfx942" if _is_hygon_arch(options.arch) else options.arch
+            amd.add_mfma_mem_schedule_pass(kernel_fn, schedule_arch)
         if options.arch == "gfx950":
             amd.add_mfma_valu_schedule_pass(kernel_fn)
 
@@ -1773,7 +1800,7 @@ class HIPBackend(BaseBackend):
         if knobs.amd.swap_mir_enable_misched and not knobs.amd.swap_mir:
             raise ValueError("TRITON_SWAP_MIR_ENABLE_MISCHED requires TRITON_SWAP_MIR to be set")
         if _is_hygon_arch(options.arch):
-            amdgcn = _compile_hygon_amdgcn(src, target_triple)
+            amdgcn = _compile_hygon_amdgcn(src, target_triple, options.hygon_clang_mllvm)
         elif knobs.amd.swap_mir:
             amdgcn = translate_mir_to_asm(os.path.join(knobs.amd.swap_mir, dump_file_id + '.txt'), target_triple,
                                           options.arch, features, flags, options.enable_fp_fusion, False,

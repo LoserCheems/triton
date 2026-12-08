@@ -269,7 +269,7 @@ py::object layoutToGluon(Attribute layout, bool isRubin = false) {
         amdMfma.getVersion(), toStdVector(amdMfma.getInstrShape()),
         amdMfma.getIsTransposed(), toStdVector(amdMfma.getWarpsPerCTA()),
         amdMfma.getElementBitWidth(), toStdVector(amdMfma.getTilesPerWarp()),
-        cgaBases);
+        cgaBases, static_cast<uint32_t>(amdMfma.getMmacLayout()));
   } else if (auto amdWmma = dyn_cast<ttg::AMDWmmaEncodingAttr>(layout)) {
     auto cgaBases = getCgaLayoutBases(amdWmma.getCGALayout());
     const auto &ctaLayout = amdWmma.getCtaLayout();
@@ -572,13 +572,14 @@ void init_gluon_ir(py::module_ &m) {
               std::vector<unsigned> &instrShape, bool transposed,
               std::vector<std::vector<int32_t>> &cgaBases,
               std::vector<unsigned> &tilesPerWarp,
-              unsigned elementBitWidth) -> Attribute {
+              unsigned elementBitWidth, unsigned mmacLayout) -> Attribute {
              auto ctx = self.getContext();
              unsigned rank = warpsPerCta.size();
              auto cgaLayout = buildCgaLayoutAttr(ctx, cgaBases, rank);
-             return ttg::AMDMfmaEncodingAttr::get(
+             auto layout = *ttg::symbolizeMmacLayout(mmacLayout);
+             return self.getChecked<ttg::AMDMfmaEncodingAttr>(
                  ctx, version, warpsPerCta, instrShape, transposed, cgaLayout,
-                 tilesPerWarp, elementBitWidth);
+                 tilesPerWarp, elementBitWidth, layout);
            })
       .def("get_amd_wmma_layout",
            [](GluonOpBuilder &self, unsigned version, bool transposed,

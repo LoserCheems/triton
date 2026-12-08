@@ -924,6 +924,23 @@ bool canLoadDirectToLDS(const triton::AMD::TargetInfo &targetInfo,
       *failureReason = std::move(reason);
   };
 
+  // BW1100 can use m0's transpose/swizzle mode to write a coalesced 128-bit
+  // buffer load into the packed MMAC SharedLinear layouts.  The generic GFX9
+  // analysis sees those layouts as one 16-bit element at a time because it
+  // models only plain coalesced LDS writes; preserve the source vector here so
+  // the lowering can encode the hardware swizzle instead.
+  if (targetInfo.getBaseArch() == "gfx938" &&
+      isa<triton::gpu::SharedLinearEncodingAttr>(dstEnc)) {
+    int elemBitWidth = tt::getPointeeBitWidth(srcTy);
+    vectorSize = fitToValidDirectToLdsVecSize(vectorSize, elemBitWidth,
+                                               targetInfo);
+    if (vectorSize * elemBitWidth == 128)
+      return true;
+    setReason("gfx938 packed SharedLinear direct-to-LDS copies require a "
+              "128-bit source vector");
+    return false;
+  }
+
   // For padded encodings restrict vec by the min interval
   auto paddedEnc = triton::gpu::getPaddedEncoding(dstEnc);
   if (paddedEnc) {

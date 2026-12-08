@@ -420,6 +420,38 @@ static LinearLayout broadcastedDotOperandLayout(MLIRContext *ctx,
   return layout;
 }
 
+static LinearLayout getLinearLayoutForMmacLayout(
+    MLIRContext *ctx, MmacLayout mmacLayout,
+    ArrayRef<StringAttr> outDimNames) {
+  StringAttr kRegister = S("register");
+  StringAttr kLane = S("lane");
+  switch (mmacLayout) {
+  case MmacLayout::LEGACY:
+    return LinearLayout(
+        {{kRegister, {{4, 0}, {8, 0}}},
+         {kLane, {{0, 1}, {0, 2}, {0, 4}, {0, 8}, {1, 0}, {2, 0}}}},
+        outDimNames);
+  case MmacLayout::INTERLEAVE:
+    return LinearLayout(
+        {{kRegister, {{1, 0}, {2, 0}}},
+         {kLane, {{0, 1}, {0, 2}, {0, 4}, {0, 8}, {4, 0}, {8, 0}}}},
+        outDimNames);
+  case MmacLayout::TRANSPOSE:
+    return LinearLayout(
+        {{kRegister, {{0, 4}, {0, 8}}},
+         {kLane, {{1, 0}, {2, 0}, {4, 0}, {8, 0}, {0, 1}, {0, 2}}}},
+        outDimNames);
+  case MmacLayout::INTERLEAVE_TRANSPOSE:
+    return LinearLayout(
+        {{kRegister, {{0, 1}, {0, 2}}},
+         {kLane, {{1, 0}, {2, 0}, {4, 0}, {8, 0}, {0, 4}, {0, 8}}}},
+        outDimNames);
+  case MmacLayout::MFMA:
+    llvm_unreachable("MFMA does not use an HCU MMAC fragment layout");
+  }
+  llvm_unreachable("unsupported HCU MMAC fragment layout");
+}
+
 LinearLayout
 AMDMfmaEncodingAttr::toLinearLayout(ArrayRef<int64_t> shape) const {
   int rank = shape.size();
@@ -463,7 +495,10 @@ AMDMfmaEncodingAttr::toLinearLayout(ArrayRef<int64_t> shape) const {
   int tiles = (mDim * nDim) / (warpSize * height);
 
   LinearLayout tileLayout = LinearLayout::empty();
-  if (!isTransposed) {
+  if (isHCUMmac()) {
+    tileLayout =
+        getLinearLayoutForMmacLayout(ctx, getMmacLayout(), {dimN, dimM});
+  } else if (!isTransposed) {
     // Each lane holds 'height' elements along the M dimension.
     LinearLayout regs = LinearLayout::identity1D(height, kRegister, dimM);
     // First, distribute the lanes along the N dimension.

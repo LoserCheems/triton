@@ -163,6 +163,27 @@ class HIPUtils(object):
         self.load_binary = mod.load_binary
         self.unload_module = mod.unload_module
         self.get_device_properties = mod.get_device_properties
+        if knobs.runtime.override_arch and knobs.runtime.override_arch.split(':')[0] == "gfx938":
+            # DTK's hipDeviceProp_t ABI differs from upstream ROCm's. PyTorch
+            # already carries the matching DTK binding, so use it for the small
+            # property dictionary required by Triton's runtime.
+            def get_hygon_device_properties(device):
+                import torch
+                prop = torch.cuda.get_device_properties(device)
+                return {
+                    "max_shared_mem": prop.shared_memory_per_block,
+                    "max_num_regs": prop.regs_per_multiprocessor,
+                    "multiprocessor_count": prop.multi_processor_count,
+                    "sm_clock_rate": prop.clock_rate,
+                    "mem_clock_rate": prop.memory_clock_rate,
+                    "mem_bus_width": prop.memory_bus_width,
+                    "arch": prop.gcnArchName,
+                    "warpSize": prop.warp_size,
+                    "max_threads_per_sm": prop.max_threads_per_multi_processor,
+                    "cooperativeLaunch": False,
+                }
+
+            self.get_device_properties = get_hygon_device_properties
         self.create_tdm_descriptor = mod.create_tdm_descriptor
         self.launch = mod.launch
         self.build_signature_metadata = mod.build_signature_metadata
@@ -363,6 +384,10 @@ class HIPDriver(GPUDriver):
         return ty_to_cpp(ty)
 
     def get_current_target(self):
+        if knobs.runtime.override_arch and knobs.runtime.override_arch.split(':')[0] == "gfx938":
+            # Avoid reading hipDeviceProp_t with the upstream ROCm ABI before
+            # the DTK-aware property adapter above is active.
+            return GPUTarget("hip", "gfx938", 64)
         device = self.get_current_device()
         device_properties = self.utils.get_device_properties(device)
         arch = knobs.runtime.override_arch or device_properties['arch']

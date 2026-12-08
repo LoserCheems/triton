@@ -105,6 +105,37 @@ def test_strict_target_triple():
     assert compiler.amd.has_architected_sgprs("gfx1250-strict")
 
 
+@pytest.mark.parametrize(
+    "amd_name,hcu_name",
+    [
+        (
+            "llvm.amdgcn.mfma.f32.16x16x16bf16.1k",
+            "llvm.hcu.mmac.f32.16x16x16.bf16",
+        ),
+        (
+            "llvm.amdgcn.mfma.f32.16x16x16f16",
+            "llvm.hcu.mmac.f32.16x16x16.f16",
+        ),
+    ],
+)
+def test_adapt_llir_for_hygon_mmac(amd_name, hcu_name):
+    source = f'''target datalayout = "e-p:64:64"
+target triple = "amdgcn-amd-amdhsa"
+define void @kernel(<4 x i16> %a, <4 x i16> %b, <4 x float> %c) {{
+  %d = call <4 x float> @{amd_name}(<4 x i16> %a, <4 x i16> %b, <4 x float> %c, i32 0, i32 0, i32 0)
+  ret void
+}}
+declare <4 x float> @{amd_name}(<4 x i16>, <4 x i16>, <4 x float>, i32 immarg, i32 immarg, i32 immarg)
+'''
+
+    adapted = compiler._adapt_llir_for_hygon(source)
+
+    assert amd_name not in adapted
+    assert f"@{hcu_name}" in adapted
+    assert ", i1 false, i1 false)" in adapted
+    assert ", i1, i1)" in adapted
+
+
 def test_named_barrier_address_space():
     arch = "gfx1250"
     triple = compiler.amd.get_target_triple(arch)

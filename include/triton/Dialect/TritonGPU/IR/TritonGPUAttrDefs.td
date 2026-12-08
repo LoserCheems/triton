@@ -2,6 +2,7 @@
 #define TRITONGPU_ATTRDEFS
 
 include "triton/Dialect/TritonGPU/IR/TritonGPUAttrInterfaces.td"
+include "triton/Dialect/TritonGPU/IR/TritonGPUEnums.td"
 
 // Set bits select warp and CTA coordinates that must be zero.
 def ThreadDomainAttr : TritonGPU_Attr<"ThreadDomain", "thread_domain"> {
@@ -1058,7 +1059,8 @@ w2 w2 w3 w3
     "bool":$isTransposed,
     "CGAEncodingAttr":$CGALayout,
     ArrayRefParameter<"unsigned">:$tilesPerWarp,
-    "unsigned":$elementBitWidth
+    "unsigned":$elementBitWidth,
+    DefaultValuedParameter<"MmacLayout", "MmacLayout::MFMA">:$mmacLayout
   );
 
   let builders = [
@@ -1068,13 +1070,15 @@ w2 w2 w3 w3
                      "bool":$isTransposed,
                      "CGAEncodingAttr":$CGALayout,
                      CArg<"ArrayRef<unsigned>", "{}">:$tpw,
-                     CArg<"unsigned", "0">:$elementBitWidth), [{
+                     CArg<"unsigned", "0">:$elementBitWidth,
+                     CArg<"MmacLayout", "MmacLayout::MFMA">:$mmacLayout), [{
       SmallVector<unsigned> tilesPerWarp(tpw);
       if (tilesPerWarp.empty())
         tilesPerWarp = SmallVector<unsigned>(warpsPerCTA.size(), 1);
       if (elementBitWidth == 0)
         elementBitWidth = 32;
-      return $_get($_ctxt, version, warpsPerCTA, instrShape, isTransposed, CGALayout, tilesPerWarp, elementBitWidth);
+      return $_get($_ctxt, version, warpsPerCTA, instrShape, isTransposed,
+                   CGALayout, tilesPerWarp, elementBitWidth, mmacLayout);
     }]>
   ];
 
@@ -1093,6 +1097,8 @@ w2 w2 w3 w3
         CGAEncodingAttr cgaLayout, int operandIdx, ArrayRef<int64_t> operandShape,
         ArrayRef<unsigned> sharedOrder, unsigned vectorSize,
         unsigned elemBitWidth, bool needTrans) const;
+
+    bool isHCUMmac() const { return getMmacLayout() != MmacLayout::MFMA; }
   }];
 
   let genVerifyDecl = 1;

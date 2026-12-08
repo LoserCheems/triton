@@ -2,6 +2,18 @@
 #define TRITONGPU_ENUMS
 
 include "mlir/IR/EnumAttr.td"
+
+def TTG_MmacLayoutEnum : I32EnumAttr<
+    "MmacLayout", "HCU MMAC accumulator fragment layout",
+    [
+        I32EnumAttrCase<"MFMA", 0, "mfma">,
+        I32EnumAttrCase<"LEGACY", 1, "legacy">,
+        I32EnumAttrCase<"INTERLEAVE", 2, "interleave">,
+        I32EnumAttrCase<"TRANSPOSE", 3, "transpose">,
+        I32EnumAttrCase<"INTERLEAVE_TRANSPOSE", 4, "interleave_transpose">
+    ]> {
+  let cppNamespace = "::mlir::triton::gpu";
+}
 include "triton/Dialect/TritonGPU/IR/TritonGPUDialect.td"
 
 def TTG_NVMmaPadding : I32EnumAttr<"NVMmaPadding", "NVIDIA shared memory packing", [
